@@ -1,0 +1,242 @@
+name: LWJGL Build
+# The following:
+#   - fetch-depth: 0
+#   - git remote add upstream https://github.com/KhronosGroup/KTX-Software.git
+#   - git fetch --all --tags
+# are required for the build to correctly set the library version.
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  S3_PARAMS: --cache-control "public,must-revalidate,proxy-revalidate,max-age=0"
+  KTX_CMAKE_PARAMS: -DBASISU_SUPPORT_OPENCL=OFF -DKTX_FEATURE_TESTS=OFF -DKTX_FEATURE_TOOLS=OFF
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    container: ${{ matrix.CONTAINER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            ISA_CMAKE_PARAMS: -DASTCENC_ISA_SSE41=ON
+            RUNNER: ubuntu-latest
+            # Build against glibc 2.28 with GCC 15.
+            CONTAINER: almalinux:8@sha256:4a87d2615a770506e204c27d6248ac97f4df67f4e41e2e9c47c81f0ed0be98cb
+            CPU_FLAGS: -march=x86-64-v2
+          - ARCH: arm64
+            ISA_CMAKE_PARAMS: -DASTCENC_ISA_NEON=OFF -DASTCENC_ISA_NONE=ON
+            RUNNER: ubuntu-24.04-arm
+          - ARCH: ppc64le
+            RUNNER: ubuntu-24.04
+            CROSS_ARCH: ppc64el
+            TRIPLET: powerpc64le-linux-gnu
+            CPU_FLAGS: -mcpu=powerpc64le
+          - ARCH: riscv64
+            RUNNER: ubuntu-24.04
+            CROSS_ARCH: riscv64
+            TRIPLET: riscv64-linux-gnu
+            CPU_FLAGS: -march=rv64g
+    env:
+      TRIPLET: ${{ matrix.TRIPLET }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies and activate GCC 15
+        if: matrix.ARCH == 'x64'
+        run: |
+          dnf -y install git epel-release dnf-plugins-core
+          dnf config-manager --set-enabled powertools
+          dnf -y install gcc-toolset-15-gcc gcc-toolset-15-gcc-c++ make cmake awscli
+          source /opt/rh/gcc-toolset-15/enable
+          test "$(gcc -dumpversion)" = 15
+          echo /opt/rh/gcc-toolset-15/root/usr/bin >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install GCC 14
+        if: matrix.ARCH != 'x64'
+        run: |
+          sudo apt-get update
+          if [[ -n "$TRIPLET" ]]; then
+            sudo apt-get -yq install cmake "gcc-14-$TRIPLET" "g++-14-$TRIPLET" libc6-dev-${{ matrix.CROSS_ARCH }}-cross
+          else
+            sudo apt-get -yq install cmake gcc-14 g++-14
+          fi
+      - name: Fetch tags
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git remote add upstream https://github.com/KhronosGroup/KTX-Software.git
+          git fetch --all --tags
+      - name: Configure build
+        env:
+          CFLAGS: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          target=()
+          if [[ -n "$TRIPLET" ]]; then
+            export CC="$TRIPLET-gcc-14" CXX="$TRIPLET-g++-14"
+            export PKG_CONFIG_LIBDIR="/usr/lib/$TRIPLET/pkgconfig:/usr/share/pkgconfig"
+            target=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.ARCH }})
+          elif [[ "${{ matrix.ARCH }}" == arm64 ]]; then
+            export CC=gcc-14 CXX=g++-14
+          else
+            export CC=gcc CXX=g++
+          fi
+          cmake -B build $KTX_CMAKE_PARAMS ${{ matrix.ISA_CMAKE_PARAMS }} -DCMAKE_BUILD_TYPE=Release "${target[@]}"
+      - name: Build
+        run: |
+          cmake --build build --parallel --target ktx
+          "${TRIPLET:+$TRIPLET-}strip" build/Release/libktx.so
+      - name: Check glibc 2.28 compatibility
+        if: matrix.ARCH == 'x64'
+        run: |
+          lib=build/Release/libktx.so
+          version=$(readelf -W --version-info "$lib" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "$lib requires $version (maximum GLIBC_2.28)"
+          printf '%s\n' "$version" GLIBC_2.28 | sort -VC
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libktx.so.git
+      - name: Upload artifacts
+        env: &aws
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          aws s3 cp build/Release/libktx.so s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libktx.so.git s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  freebsd:
+    name: FreeBSD x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Start VM
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: freebsd
+          architecture: x86-64
+          version: '14.4'
+          memory: 4G
+          environment_variables: KTX_CMAKE_PARAMS
+      - name: Install build dependencies
+        shell: cpa.sh {0}
+        run: sudo pkg install -y cmake gmake
+      - name: Configure build
+        shell: cpa.sh {0}
+        run: cmake -B build $KTX_CMAKE_PARAMS -DCMAKE_BUILD_TYPE=Release -DASTCENC_ISA_SSE41=ON -DCMAKE_C_FLAGS="-march=x86-64-v2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" -DCMAKE_CXX_FLAGS="-march=x86-64-v2"
+      - name: Build
+        shell: cpa.sh {0}
+        run: |
+          cmake --build build --parallel --target ktx
+          strip build/Release/libktx.so
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libktx.so.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/Release/libktx.so s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+          aws s3 cp libktx.so.git s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+
+  macos:
+    name: macOS ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            ISA_CMAKE_PARAMS: -DASTCENC_ISA_AVX2=ON
+            RUNNER: macos-26-intel
+            PLATFORM: x86_64
+            CPU_FLAGS: -march=x86-64-v3
+          - ARCH: arm64
+            ISA_CMAKE_PARAMS: -DASTCENC_ISA_NEON=ON
+            RUNNER: lwjgl-macos-26-arm64
+            PLATFORM: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch tags
+        run: |
+          git remote add upstream https://github.com/KhronosGroup/KTX-Software.git
+          git fetch --all --tags
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          cmake -B build $KTX_CMAKE_PARAMS ${{ matrix.ISA_CMAKE_PARAMS }} -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DCMAKE_OSX_ARCHITECTURES=${{ matrix.PLATFORM }}
+      - name: Build
+        run: |
+          cmake --build build --parallel --target ktx
+          strip -u -r build/Release/libktx.dylib
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libktx.dylib.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/Release/libktx.dylib s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libktx.dylib.git s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  windows:
+    name: Windows ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            ISA_CMAKE_PARAMS: -DASTCENC_ISA_SSE41=ON
+            RUNNER: windows-2025
+            PLATFORM: x64
+            CPU_FLAGS: /arch:SSE4.2
+          - ARCH: arm64
+            ISA_CMAKE_PARAMS: -DASTCENC_ISA_NEON=ON -DASTCENC_ISA_NONE=OFF
+            RUNNER: windows-11-arm
+            PLATFORM: ARM64
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch tags
+        run: |
+          git remote add upstream https://github.com/KhronosGroup/KTX-Software.git
+          git fetch --all --tags
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: cmake -B build -G "Visual Studio 18 2026" -A ${{ matrix.PLATFORM }} %KTX_CMAKE_PARAMS% ${{ matrix.ISA_CMAKE_PARAMS }} -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
+      - name: Build
+        run: cmake --build build --config Release --parallel --target ktx
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%%H HEAD~2..HEAD~1 > ktx.dll.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build\Release\ktx.dll s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }} || exit /b 1
+          aws s3 cp ktx.dll.git s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}

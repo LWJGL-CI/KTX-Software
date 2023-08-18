@@ -53,7 +53,10 @@ foreach(INDEX RANGE ${ASTCENC_ARTIFACTS_LEN})
         elseif(${ASTCENC_ISA_SIMD} MATCHES "sse4.1")
            set(CMAKE_OSX_ARCHITECTURES x86_64)
         elseif(${ASTCENC_ISA_SIMD} MATCHES "avx2")
-           set(CMAKE_OSX_ARCHITECTURES x86_64h)
+           # LWJGL: Keep the requested x86_64 Mach-O subtype for single-arch AVX2 builds.
+           if(ASTCENC_UNIVERSAL_BUILD OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+               set(CMAKE_OSX_ARCHITECTURES x86_64h)
+           endif()
         elseif(${ASTCENC_ISA_SIMD} MATCHES "none")
            # Using "none" uses implicit architecture
         elseif(${ASTCENC_ISA_SIMD} MATCHES "native")
